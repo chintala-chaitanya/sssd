@@ -435,6 +435,38 @@ struct idp_handle_acct_req_state {
     int idp_ret;
 };
 
+/* An initgroups response cannot be used until the user is in sysdb. Avoid
+ * starting oidc_child for an uncached user, such as an invalid SSH username.
+ * This applies to every IdP and leaves the initial user lookup unchanged. */
+static errno_t idp_initgroups_user_is_cached(TALLOC_CTX *mem_ctx,
+                                             struct be_ctx *be_ctx,
+                                             struct dp_id_data *ar,
+                                             bool *cached)
+{
+    struct ldb_result *res = NULL;
+    errno_t ret;
+
+    if (ar->extra_value != NULL
+            && strcmp(ar->extra_value, EXTRA_NAME_IS_UPN) == 0) {
+        ret = sysdb_initgroups_by_upn(mem_ctx, be_ctx->domain,
+                                      ar->filter_value, &res);
+    } else {
+        ret = sysdb_initgroups(mem_ctx, be_ctx->domain,
+                               ar->filter_value, &res);
+    }
+
+    if (ret == ENOENT) {
+        *cached = false;
+        return EOK;
+    }
+    if (ret != EOK) {
+        return ret;
+    }
+
+    *cached = res->count != 0;
+    return EOK;
+}
+
 static void idp_handle_acct_req_done(struct tevent_req *subreq);
 
 static struct tevent_req *
@@ -447,6 +479,7 @@ idp_handle_acct_req_send(TALLOC_CTX *mem_ctx,
     struct tevent_req *req;
     struct tevent_req *subreq;
     struct idp_handle_acct_req_state *state;
+    bool cached;
     errno_t ret;
 
 
@@ -487,6 +520,20 @@ idp_handle_acct_req_send(TALLOC_CTX *mem_ctx,
         if (ar->filter_type != BE_FILTER_NAME) {
             ret = EINVAL;
             state->err = "Invalid filter type";
+            goto done;
+        }
+
+        ret = idp_initgroups_user_is_cached(state, be_ctx, ar, &cached);
+        if (ret != EOK) {
+            state->err = "Cached user lookup failed";
+            goto done;
+        }
+        if (!cached) {
+            DEBUG(SSSDBG_TRACE_FUNC,
+                  "Skipping groups lookup for uncached user [%s].\n",
+                  ar->filter_value);
+            state->dp_error = DP_ERR_OK;
+            state->err = "User not cached";
             goto done;
         }
 
