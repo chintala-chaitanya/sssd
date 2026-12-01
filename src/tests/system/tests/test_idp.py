@@ -149,8 +149,10 @@ def test_idp__group_members(client: Client, keycloak: Keycloak, use_fully_qualif
         2. Create group with user as member
     :steps:
         1. Lookup group with 'getent group'
+        2. Expire the group and look it up again
     :expectedresults:
         1. Added user is member of the group
+        2. Refreshing the same member does not produce a storage error
     :customerscenario: False
     """
 
@@ -166,6 +168,17 @@ def test_idp__group_members(client: Client, keycloak: Keycloak, use_fully_qualif
     out = client.host.conn.run(f"getent group group1{domain}")
     assert out.stdout.startswith(f"group1{domain}:*:")
     assert out.stdout.endswith(f":user1{domain}")
+
+    log_file = f"/var/log/sssd/sssd_{client.sssd.default_domain}.log"
+    log_size = len(client.fs.read(log_file))
+    client.sssctl.cache_expire(users=False, groups=True)
+
+    refreshed = client.host.conn.run(f"getent group group1{domain}")
+    assert refreshed.stdout == out.stdout
+
+    new_log = client.fs.read(log_file)[log_size:]
+    assert "Failed to store user" not in new_log
+    assert "Failed to store JSON user" not in new_log
 
 
 @pytest.mark.parametrize("use_fully_qualified_names", ["true", "false"])

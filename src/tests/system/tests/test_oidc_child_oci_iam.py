@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import uuid
 
 import pytest
 from sssd_test_framework.roles.client import Client
@@ -112,6 +113,25 @@ def test_oidc_child_oci_iam__identity_and_membership(client: Client):
 
     members_data = json.loads(_run_identity_lookup(client, "--get-group-members", group).stdout)
     assert expected_posix_user in [item["posixUsername"] for item in members_data]
+
+
+@pytest.mark.importance("high")
+@pytest.mark.topology(KnownTopology.Client)
+def test_oidc_child_oci_iam__unknown_identity_has_no_memberships(client: Client):
+    """An unknown user or group has no memberships; the lookups must not fail."""
+
+    missing_name = "sssd_missing_" + uuid.uuid4().hex
+    user_data = json.loads(_run_identity_lookup(client, "--get-user", missing_name).stdout)
+    groups_data = json.loads(
+        _run_identity_lookup(client, "--get-user-groups", missing_name).stdout
+    )
+    members_data = json.loads(
+        _run_identity_lookup(client, "--get-group-members", missing_name).stdout
+    )
+
+    assert user_data == []
+    assert groups_data == []
+    assert members_data == []
 
 
 @pytest.mark.importance("high")

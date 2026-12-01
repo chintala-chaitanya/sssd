@@ -195,7 +195,12 @@ static errno_t oci_iam_get_first_id(TALLOC_CTX *mem_ctx, const char *data,
     json_error_t json_error;
 
     array = json_loads(data, 0, &json_error);
-    if (!json_is_array(array) || json_array_size(array) == 0) {
+    if (!json_is_array(array)) {
+        json_decref(array);
+        return EINVAL;
+    }
+
+    if (json_array_size(array) == 0) {
         json_decref(array);
         return ENOENT;
     }
@@ -480,6 +485,12 @@ static errno_t oci_iam_lookup(TALLOC_CTX *mem_ctx, enum oidc_cmd oidc_cmd,
     }
 
     ret = oci_iam_get_first_id(rest_ctx, resources, &object_id);
+    if (ret == ENOENT) {
+        /* There are no memberships when the requested user or group does
+         * not exist. Return the empty SCIM result as an empty POSIX array. */
+        ret = EOK;
+        goto done;
+    }
     if (ret != EOK) {
         goto done;
     }
