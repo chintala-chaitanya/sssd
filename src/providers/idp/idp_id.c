@@ -175,6 +175,7 @@ struct idp_type_get_state {
     /* set_non_posix is currently not used but is a placeholder for future
      * support of application domains. */
     bool set_non_posix;
+    bool token_retry;
 };
 
 static errno_t idp_type_get_step(struct tevent_req *req);
@@ -261,6 +262,7 @@ static errno_t idp_type_get_step(struct tevent_req *req)
 
     state->idp_req->idp_options = state->idp_id_ctx->idp_options;
     state->idp_req->metadata_cache = state->idp_id_ctx->metadata_cache;
+    state->idp_req->use_client_token_cache = true;
 
     ret = set_oidc_extra_args(state, state->idp_id_ctx, state->lookup_type,
                               state->filter_value,
@@ -298,6 +300,23 @@ static void idp_type_get_done(struct tevent_req *subreq)
     talloc_zfree(subreq);
     if (ret != EOK) {
         state->dp_error = DP_ERR_FATAL;
+        tevent_req_error(req, ret);
+        return;
+    }
+
+    if (buflen == (ssize_t) strlen("{\"idp_error\":\"invalid_token\"}")
+            && memcmp(buf, "{\"idp_error\":\"invalid_token\"}", buflen) == 0
+            && !state->token_retry) {
+        state->token_retry = true;
+        talloc_free(state->idp_id_ctx->metadata_cache->client_token);
+        state->idp_id_ctx->metadata_cache->client_token = NULL;
+        state->idp_id_ctx->metadata_cache->client_token_expires_at = 0;
+        talloc_free(buf);
+        talloc_zfree(state->idp_req);
+        ret = idp_type_get_step(req);
+        if (ret == EOK) {
+            return;
+        }
         tevent_req_error(req, ret);
         return;
     }

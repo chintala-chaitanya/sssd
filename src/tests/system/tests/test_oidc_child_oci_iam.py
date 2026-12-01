@@ -59,6 +59,53 @@ def _run_identity_lookup(client: Client, action: str, name: str):
 
 @pytest.mark.importance("high")
 @pytest.mark.topology(KnownTopology.Client)
+def test_oidc_child_oci_iam__client_credentials_token_reuse(client: Client):
+    """A token obtained once can authorize multiple identity lookups."""
+
+    user = _environment("SSSD_TEST_OCI_IAM_USER")
+    base_args = _identity_args()
+    token_command = shlex.join(
+        [OIDC_CHILD, *base_args, "--get-client-credentials-token"]
+    )
+    token_reply = client.host.conn.run(
+        token_command, input=_environment("SSSD_TEST_OCI_IAM_CLIENT_SECRET")
+    )
+    token_data = json.loads(token_reply.stdout)
+    assert token_data["access_token"]
+    assert token_data["expires_in"] > 0
+
+    lookup_args = [arg for arg in base_args if arg != "--client-secret-stdin"]
+    for _ in range(2):
+        command = shlex.join(
+            [OIDC_CHILD, *lookup_args, "--access-token-stdin",
+             "--get-user", "--name=" + user]
+        )
+        result = client.host.conn.run(command, input=token_data["access_token"])
+        assert json.loads(result.stdout)[0]["idpUserIdentifier"] == user
+
+
+@pytest.mark.importance("high")
+@pytest.mark.topology(KnownTopology.Client)
+def test_oidc_child_oci_iam__invalid_cached_token(client: Client):
+    """A rejected cached token gives the backend a retry signal."""
+
+    user = _environment("SSSD_TEST_OCI_IAM_USER")
+    lookup_args = [
+        arg for arg in _identity_args() if arg != "--client-secret-stdin"
+    ]
+    command = shlex.join(
+        [OIDC_CHILD, *lookup_args, "--access-token-stdin",
+         "--get-user", "--name=" + user]
+    )
+    result = client.host.conn.run(
+        command, input="invalid", raise_on_error=False
+    )
+    assert result.rc != 0
+    assert result.stdout == '{"idp_error":"invalid_token"}'
+
+
+@pytest.mark.importance("high")
+@pytest.mark.topology(KnownTopology.Client)
 def test_oidc_child_oci_iam__openid_configuration(client: Client):
     """Return discovered endpoints while retaining OCI's configured device endpoint."""
 

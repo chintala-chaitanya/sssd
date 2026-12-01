@@ -23,14 +23,17 @@
 */
 
 #include <jansson.h>
+#include <limits.h>
 #include <time.h>
 
 #include "util/child_common.h"
+#include "util/memory_erase.h"
 #include "providers/idp/idp_common.h"
 
 #define OIDC_CHILD SSSD_LIBEXEC_PATH"/oidc_child"
 #define OIDC_CHILD_LOG_FILE "oidc_child"
 #define IDP_METADATA_RETRY_DELAY 5
+#define IDP_TOKEN_EXPIRY_MARGIN 60
 
 struct handle_oidc_child_state {
     struct tevent_context *ev;
@@ -511,6 +514,289 @@ static errno_t idp_metadata_get_recv(struct tevent_req *req)
     return EOK;
 }
 
+struct idp_token_waiter {
+    struct idp_token_waiter *prev;
+    struct idp_token_waiter *next;
+    struct idp_metadata_cache *cache;
+    struct tevent_req *req;
+};
+
+struct idp_token_wait_state {
+    struct idp_token_waiter *waiter;
+};
+
+static int idp_token_waiter_destructor(struct idp_token_waiter *waiter)
+{
+    if (waiter->cache != NULL) {
+        DLIST_REMOVE(waiter->cache->client_token_waiters, waiter);
+        waiter->cache = NULL;
+    }
+    return 0;
+}
+
+static const char *idp_child_arg_value(const char *const *args,
+                                       const char *prefix)
+{
+    size_t len = strlen(prefix);
+    size_t i;
+
+    for (i = 0; args[i] != NULL; i++) {
+        if (strncmp(args[i], prefix, len) == 0) {
+            return args[i] + len;
+        }
+    }
+    return NULL;
+}
+
+static void idp_token_notify_waiters(struct idp_metadata_cache *cache,
+                                      errno_t ret)
+{
+    struct idp_token_waiter *waiter;
+    time_t now = time(NULL);
+
+    if (ret == EOK) {
+        cache->client_token_retry_after = 0;
+        cache->client_token_retry_error = EOK;
+    } else {
+        cache->client_token_retry_after = now == (time_t) -1
+                                           ? 0 : now + IDP_METADATA_RETRY_DELAY;
+        cache->client_token_retry_error = ret;
+        DEBUG(SSSDBG_OP_FAILURE,
+              "Client credentials token refresh failed [%d].\n", ret);
+    }
+    while ((waiter = cache->client_token_waiters) != NULL) {
+        DLIST_REMOVE(cache->client_token_waiters, waiter);
+        waiter->cache = NULL;
+        if (ret == EOK) {
+            tevent_req_done(waiter->req);
+        } else {
+            tevent_req_error(waiter->req, ret);
+        }
+    }
+}
+
+static errno_t idp_token_store(struct idp_metadata_cache *cache,
+                               const char *endpoint,
+                               const uint8_t *buf, ssize_t len)
+{
+    json_t *reply = NULL;
+    json_t *token, *expires;
+    json_error_t error;
+    char *token_copy = NULL, *endpoint_copy = NULL;
+    json_int_t ttl, margin;
+    time_t now;
+    errno_t ret = EINVAL;
+
+    if (len <= 0) {
+        return EINVAL;
+    }
+    reply = json_loadb((const char *) buf, len, 0, &error);
+    if (!json_is_object(reply)) {
+        goto done;
+    }
+    token = json_object_get(reply, "access_token");
+    expires = json_object_get(reply, "expires_in");
+    if (!json_is_string(token) || json_string_length(token) == 0
+            || !json_is_integer(expires)) {
+        goto done;
+    }
+    ttl = json_integer_value(expires);
+    if (ttl <= 0 || ttl > INT_MAX) {
+        goto done;
+    }
+    now = time(NULL);
+    if (now == (time_t) -1) {
+        ret = EIO;
+        goto done;
+    }
+    token_copy = talloc_strdup(cache, json_string_value(token));
+    if (token_copy != NULL) {
+        talloc_set_destructor((void *) token_copy,
+                              sss_erase_talloc_mem_securely);
+    }
+    endpoint_copy = talloc_strdup(cache, endpoint);
+    if (token_copy == NULL || endpoint_copy == NULL) {
+        ret = ENOMEM;
+        goto done;
+    }
+    margin = ttl / 10;
+    if (margin > IDP_TOKEN_EXPIRY_MARGIN) {
+        margin = IDP_TOKEN_EXPIRY_MARGIN;
+    }
+    if (margin == 0 && ttl > 1) {
+        margin = 1;
+    }
+    talloc_free(cache->client_token);
+    talloc_free(cache->client_token_endpoint);
+    cache->client_token = token_copy;
+    cache->client_token_endpoint = endpoint_copy;
+    cache->client_token_expires_at = now + ttl - margin;
+    token_copy = NULL;
+    endpoint_copy = NULL;
+    ret = EOK;
+
+done:
+    json_decref(reply);
+    talloc_free(token_copy);
+    talloc_free(endpoint_copy);
+    return ret;
+}
+
+static void idp_token_refresh_done(struct tevent_req *subreq)
+{
+    struct idp_metadata_cache *cache = tevent_req_callback_data(
+                                                subreq,
+                                                struct idp_metadata_cache);
+    uint8_t *buf = NULL;
+    ssize_t len = 0;
+    errno_t ret;
+
+    ret = handle_oidc_child_raw_recv(subreq, cache, &buf, &len);
+    if (buf != NULL) {
+        talloc_set_destructor((void *) buf,
+                              sss_erase_talloc_mem_securely);
+    }
+    if (ret == EOK) {
+        ret = idp_token_store(cache, cache->client_token_endpoint,
+                              buf, len);
+    }
+    talloc_free(buf);
+    talloc_zfree(subreq);
+    cache->client_token_refresh_req = NULL;
+    idp_token_notify_waiters(cache, ret);
+}
+
+static errno_t idp_token_start_refresh(struct idp_metadata_cache *cache,
+                                        struct tevent_context *ev,
+                                        struct idp_req *source,
+                                        const char *endpoint)
+{
+    struct idp_req *token_req;
+    const char **args;
+    const char *scope;
+    const char *client_id;
+    const char *idp_type;
+
+    scope = idp_child_arg_value(source->oidc_child_extra_args, "--scope=");
+    client_id = dp_opt_get_cstring(source->idp_options, IDP_CLIENT_ID);
+    idp_type = dp_opt_get_cstring(source->idp_options, IDP_TYPE);
+    if (scope == NULL || client_id == NULL || idp_type == NULL) {
+        return EINVAL;
+    }
+    token_req = talloc_zero(cache, struct idp_req);
+    if (token_req == NULL) {
+        return ENOMEM;
+    }
+    token_req->idp_options = source->idp_options;
+    args = talloc_zero_array(token_req, const char *, 7);
+    if (args == NULL) {
+        talloc_free(token_req);
+        return ENOMEM;
+    }
+    args[0] = "--get-client-credentials-token";
+    args[1] = talloc_asprintf(args, "--idp-type=%s", idp_type);
+    args[2] = talloc_asprintf(args, "--client-id=%s", client_id);
+    args[3] = "--client-secret-stdin";
+    args[4] = talloc_asprintf(args, "--token-endpoint=%s", endpoint);
+    args[5] = talloc_asprintf(args, "--scope=%s", scope);
+    if (args[1] == NULL || args[2] == NULL || args[4] == NULL
+            || args[5] == NULL) {
+        talloc_free(token_req);
+        return ENOMEM;
+    }
+    token_req->oidc_child_extra_args = args;
+    cache->client_token_refresh_req = handle_oidc_child_raw_send(cache, ev,
+                                                              token_req, NULL);
+    if (cache->client_token_refresh_req == NULL) {
+        talloc_free(token_req);
+        return ENOMEM;
+    }
+    talloc_steal(cache->client_token_refresh_req, token_req);
+    tevent_req_set_callback(cache->client_token_refresh_req,
+                            idp_token_refresh_done, cache);
+    return EOK;
+}
+
+static struct tevent_req *idp_token_get_send(TALLOC_CTX *mem_ctx,
+                                              struct tevent_context *ev,
+                                              struct idp_req *source)
+{
+    struct tevent_req *req;
+    struct idp_token_wait_state *state;
+    struct idp_metadata_cache *cache = source->metadata_cache;
+    const char *endpoint;
+    time_t now = time(NULL);
+    errno_t ret;
+
+    req = tevent_req_create(mem_ctx, &state, struct idp_token_wait_state);
+    if (req == NULL) {
+        return NULL;
+    }
+    endpoint = idp_child_arg_value(source->oidc_child_extra_args,
+                                   "--token-endpoint=");
+    if (endpoint == NULL) {
+        ret = EINVAL;
+        goto fail;
+    }
+    if (cache->client_token != NULL
+            && cache->client_token_endpoint != NULL
+            && strcmp(cache->client_token_endpoint, endpoint) == 0
+            && now != (time_t) -1 && now < cache->client_token_expires_at) {
+        DEBUG(SSSDBG_TRACE_FUNC, "Using cached identity access token.\n");
+        tevent_req_done(req);
+        return tevent_req_post(req, ev);
+    }
+    if (now != (time_t) -1 && now < cache->client_token_retry_after) {
+        ret = cache->client_token_retry_error;
+        goto fail;
+    }
+    if (cache->client_token_refresh_req != NULL
+            && cache->client_token_endpoint != NULL
+            && strcmp(cache->client_token_endpoint, endpoint) != 0) {
+        ret = EAGAIN;
+        goto fail;
+    }
+    state->waiter = talloc_zero(state, struct idp_token_waiter);
+    if (state->waiter == NULL) {
+        ret = ENOMEM;
+        goto fail;
+    }
+    state->waiter->cache = cache;
+    state->waiter->req = req;
+    talloc_set_destructor(state->waiter, idp_token_waiter_destructor);
+    DLIST_ADD(cache->client_token_waiters, state->waiter);
+    if (cache->client_token_refresh_req == NULL) {
+        DEBUG(SSSDBG_TRACE_FUNC,
+              "Refreshing client credentials token for identity lookups.\n");
+        talloc_free(cache->client_token_endpoint);
+        cache->client_token_endpoint = talloc_strdup(cache, endpoint);
+        if (cache->client_token_endpoint == NULL) {
+            ret = ENOMEM;
+            goto fail;
+        }
+        ret = idp_token_start_refresh(cache, ev, source, endpoint);
+        if (ret != EOK) {
+            idp_token_notify_waiters(cache, ret);
+            return tevent_req_post(req, ev);
+        }
+    }
+    return req;
+
+fail:
+    if (state->waiter != NULL) {
+        talloc_free(state->waiter);
+        state->waiter = NULL;
+    }
+    tevent_req_error(req, ret);
+    return tevent_req_post(req, ev);
+}
+
+static errno_t idp_token_get_recv(struct tevent_req *req)
+{
+    TEVENT_REQ_RETURN_ON_ERROR(req);
+    return EOK;
+}
+
 struct handle_oidc_child_cached_state {
     struct tevent_context *ev;
     struct idp_req *idp_req;
@@ -518,6 +804,52 @@ struct handle_oidc_child_cached_state {
     uint8_t *buf;
     ssize_t len;
 };
+
+static errno_t idp_token_apply(struct idp_req *idp_req,
+                                struct io_buffer **send_buffer)
+{
+    struct idp_metadata_cache *cache = idp_req->metadata_cache;
+    const char **old_args = idp_req->oidc_child_extra_args;
+    const char **new_args;
+    struct io_buffer *buf;
+    size_t n = 0, c = 0, i;
+
+    if (cache->client_token == NULL) {
+        return EINVAL;
+    }
+    while (old_args[n] != NULL) {
+        n++;
+    }
+    new_args = talloc_zero_array(idp_req, const char *, n + 2);
+    if (new_args == NULL) {
+        return ENOMEM;
+    }
+    for (i = 0; i < n; i++) {
+        if (strcmp(old_args[i], "--client-secret-stdin") != 0
+                && strcmp(old_args[i], "--libcurl-debug") != 0) {
+            new_args[c++] = old_args[i];
+        }
+    }
+    new_args[c++] = "--access-token-stdin";
+    buf = talloc_zero(idp_req, struct io_buffer);
+    if (buf == NULL) {
+        talloc_free(new_args);
+        return ENOMEM;
+    }
+    buf->size = strlen(cache->client_token);
+    buf->data = talloc_size(buf, buf->size);
+    if (buf->data == NULL) {
+        talloc_free(buf);
+        talloc_free(new_args);
+        return ENOMEM;
+    }
+    talloc_set_destructor((void *) buf->data,
+                          sss_erase_talloc_mem_securely);
+    memcpy(buf->data, cache->client_token, buf->size);
+    idp_req->oidc_child_extra_args = new_args;
+    *send_buffer = buf;
+    return EOK;
+}
 
 static errno_t idp_metadata_apply(struct idp_req *idp_req)
 {
@@ -565,6 +897,41 @@ static errno_t idp_metadata_apply(struct idp_req *idp_req)
 
 static void handle_oidc_child_cached_done(struct tevent_req *subreq);
 
+static errno_t handle_oidc_child_cached_run(struct tevent_req *req)
+{
+    struct handle_oidc_child_cached_state *state = tevent_req_data(
+                                  req, struct handle_oidc_child_cached_state);
+    struct tevent_req *subreq;
+
+    subreq = handle_oidc_child_raw_send(state, state->ev, state->idp_req,
+                                         state->send_buffer);
+    if (subreq == NULL) {
+        return ENOMEM;
+    }
+    tevent_req_set_callback(subreq, handle_oidc_child_cached_done, req);
+    return EOK;
+}
+
+static void handle_oidc_child_token_done(struct tevent_req *subreq)
+{
+    struct tevent_req *req = tevent_req_callback_data(subreq,
+                                                      struct tevent_req);
+    struct handle_oidc_child_cached_state *state = tevent_req_data(
+                                  req, struct handle_oidc_child_cached_state);
+    errno_t ret = idp_token_get_recv(subreq);
+
+    talloc_zfree(subreq);
+    if (ret == EOK) {
+        ret = idp_token_apply(state->idp_req, &state->send_buffer);
+    }
+    if (ret == EOK) {
+        ret = handle_oidc_child_cached_run(req);
+    }
+    if (ret != EOK) {
+        tevent_req_error(req, ret);
+    }
+}
+
 static errno_t handle_oidc_child_cached_start(struct tevent_req *req)
 {
     struct handle_oidc_child_cached_state *state = tevent_req_data(
@@ -579,13 +946,16 @@ static errno_t handle_oidc_child_cached_start(struct tevent_req *req)
             return ret;
         }
     }
-    subreq = handle_oidc_child_raw_send(state, state->ev, state->idp_req,
-                                         state->send_buffer);
-    if (subreq == NULL) {
-        return ENOMEM;
+    if (state->idp_req->use_client_token_cache
+            && state->idp_req->metadata_cache != NULL) {
+        subreq = idp_token_get_send(state, state->ev, state->idp_req);
+        if (subreq == NULL) {
+            return ENOMEM;
+        }
+        tevent_req_set_callback(subreq, handle_oidc_child_token_done, req);
+        return EOK;
     }
-    tevent_req_set_callback(subreq, handle_oidc_child_cached_done, req);
-    return EOK;
+    return handle_oidc_child_cached_run(req);
 }
 
 static void handle_oidc_child_metadata_done(struct tevent_req *subreq)

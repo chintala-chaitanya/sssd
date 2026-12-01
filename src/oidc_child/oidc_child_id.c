@@ -933,7 +933,8 @@ errno_t oidc_get_id(TALLOC_CTX *mem_ctx, enum oidc_cmd oidc_cmd,
                     const char *client_id, const char *client_secret,
                     const char *pkcs12_client_creds,
                     enum client_auth_method client_auth_method,
-                    const char *token_endpoint, const char *scope, char **out)
+                    const char *token_endpoint, const char *scope,
+                    const char *cached_token, char **out)
 {
     errno_t ret;
     struct rest_ctx *rest_ctx;
@@ -947,7 +948,8 @@ errno_t oidc_get_id(TALLOC_CTX *mem_ctx, enum oidc_cmd oidc_cmd,
         return EINVAL;
     }
 
-    if (client_id == NULL || client_secret == NULL || token_endpoint == NULL
+    if (client_id == NULL || (client_secret == NULL && cached_token == NULL)
+            || token_endpoint == NULL
             || input == NULL) {
         DEBUG(SSSDBG_CRIT_FAILURE, "Missing required argument.\n");
         return EINVAL;
@@ -961,16 +963,24 @@ errno_t oidc_get_id(TALLOC_CTX *mem_ctx, enum oidc_cmd oidc_cmd,
         return ENOMEM;
     }
 
-    ret = client_credentials_grant(rest_ctx, token_endpoint,
-                                   client_id, client_secret, scope);
-    if (ret != EOK) {
-        DEBUG(SSSDBG_OP_FAILURE,
-              "Failed to get access token with client credentials grant.\n");
-        goto done;
-    }
+    if (cached_token == NULL) {
+        ret = client_credentials_grant(rest_ctx, token_endpoint,
+                                       client_id, client_secret, scope);
+        if (ret != EOK) {
+            DEBUG(SSSDBG_OP_FAILURE,
+                  "Failed to get access token with client credentials grant.\n");
+            goto done;
+        }
 
-    cli_cred_reply = talloc_strdup(rest_ctx, get_http_data(rest_ctx));
-    bearer_token = get_bearer_token(rest_ctx, cli_cred_reply);
+        cli_cred_reply = talloc_strdup(rest_ctx, get_http_data(rest_ctx));
+        bearer_token = get_bearer_token(rest_ctx, cli_cred_reply);
+        if (bearer_token == NULL) {
+            ret = EINVAL;
+            goto done;
+        }
+    } else {
+        bearer_token = cached_token;
+    }
 
     if (input_type ==TYPE_OBJECT_ID) {
         ret = ENOTSUP;

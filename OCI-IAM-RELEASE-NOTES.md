@@ -36,6 +36,10 @@ idp_type = oci_iam:https://<IDENTITY-DOMAIN>.identity.oraclecloud.com
 - Caches discovered endpoint metadata in the SSSD backend (default: one hour),
   coalesces concurrent refreshes, and waits five seconds before retrying a
   failed refresh. This cache is separate from user/group identity caches.
+- Reuses a client-credentials access token across identity lookups in the
+  backend until shortly before expiry, coalesces concurrent refreshes, and
+  refreshes once after a 401 response. This does not cache Device Code user
+  tokens or change user/group cache lifetimes.
 - Maps OCI SCIM object IDs deterministically to SSSD-generated UID/GID values.
 - Allows a stable `idp_idmap_seed` to preserve those numeric IDs when moving
   from an explicit token endpoint to issuer discovery.
@@ -51,22 +55,23 @@ idp_type = oci_iam:https://<IDENTITY-DOMAIN>.identity.oraclecloud.com
 
 | File | Why it changed |
 | --- | --- |
-| `src/oidc_child/oidc_child_id.c` | Primary OCI IAM adapter: OCI SCIM requests, pagination, filter escaping, object normalization, email-name mapping, and provider dispatch. |
-| `src/oidc_child/oidc_child.c` | Recognizes OCI IAM configuration and rejects insecure OCI endpoint URLs. |
-| `src/oidc_child/oidc_child_curl.c` | Sends the OCI-required device-code parameter and selects device-request client authentication from shared provider behavior. |
-| `src/oidc_child/oidc_child_util.h` | Carries provider behavior through the shared Device Code flow. |
+| `src/oidc_child/oidc_child_id.c` | Primary OCI IAM adapter: OCI SCIM requests, pagination, filter escaping, object normalization, email-name mapping, and provider dispatch; accepts a cached identity token. |
+| `src/oidc_child/oidc_child.c` | Recognizes OCI IAM configuration, rejects insecure OCI endpoint URLs, obtains client-credentials tokens, and accepts cached tokens over standard input. |
+| `src/oidc_child/oidc_child_curl.c` | Sends the OCI-required device-code parameter, selects device-request client authentication from shared provider behavior, and distinguishes HTTP 401 for token refresh. |
+| `src/oidc_child/oidc_child_util.h` | Carries provider behavior through the shared Device Code flow and declares the client-token command. |
 | `src/oidc_child/oidc_child_json.c` | Uses RFC 8628's five-second fallback when a Device Code response omits `interval`, and merges explicit endpoint values with discovered metadata. |
 | `src/db/sysdb.h` | Defines the cached full IdP user identifier attribute. |
 | `src/providers/idp/idp_id_eval.c` and `idp_id.h` | Store OCI's full `userName` for authentication matching, remove stale cached supplementary memberships on refresh, and use the configured stable ID-mapping seed. |
+| `src/providers/idp/idp_id.c` | Skips group lookups for uncached users and retries a lookup once after a cached token is rejected. |
 | `src/providers/idp/idp_auth.c` | Selects the OIDC `sub` claim as OCI IAM's default authenticated-user identifier while honoring a configured identifier claim. |
 | `src/providers/idp/idp_auth_eval.c` | Validates the OIDC `sub` claim against the cached full OCI identifier rather than the SCIM object ID. |
 | `src/util/oidc_provider.c` and `.h` | Define the shared provider-behavior table and enum instead of an OCI-specific boolean in the Device Code path. |
-| `src/providers/idp/oidc_child_handler.c` and `idp_common.h` | Discover and cache OIDC metadata once per backend cache lifetime, apply explicit endpoint overrides, share in-flight refreshes, and delay retries after a failed refresh. |
+| `src/providers/idp/oidc_child_handler.c` and `idp_common.h` | Discover and cache OIDC metadata, apply explicit endpoint overrides, and share in-flight refreshes; also cache client-credentials tokens in backend memory for identity lookups. |
 | `src/providers/idp/idp_opts.c`, `idp_init.c`, `idp_auth.h`, and `src/config/cfg_rules.ini` | Add the configurable authenticated-user claim and stable ID-mapping seed while preserving existing mapping behavior by default. |
 | `src/man/sssd-idp.5.xml` | Documents OCI IAM configuration, issuer discovery, metadata-cache lifetime, HTTPS requirements, and Linux username mapping. |
 | `src/tests/system/tests/test_oidc_child.py` | Adds regression coverage for HTTPS-only OCI endpoints and explicit endpoint precedence. |
 | `src/tests/system/tests/test_idp.py` | Adds regression coverage for removal of stale IdP group memberships. |
-| `src/tests/system/tests/test_oidc_child_oci_iam.py` | New OCI IAM contract tests for SCIM lookups and Device Code behavior. |
+| `src/tests/system/tests/test_oidc_child_oci_iam.py` | New OCI IAM contract tests for SCIM lookups, Device Code behavior, token reuse, and invalid-token signaling. |
 | `OCI-IAM-runbook.md` | New operational guide for building, deploying, configuring, and testing on OL10. |
 
 ## Security and compatibility
@@ -75,6 +80,8 @@ idp_type = oci_iam:https://<IDENTITY-DOMAIN>.identity.oraclecloud.com
 - OCI SCIM filter values are escaped before they are sent to the remote API.
 - OCI client secrets are read from SSSD configuration or standard input; tests
   do not place them on a command line.
+- Cached identity access tokens are passed to child processes over standard
+  input, kept in backend memory, and erased when replaced or freed.
 - Existing Entra ID and Keycloak behavior is retained. The group-membership
   cache-refresh fix also benefits existing IdP providers.
 - OCI email local parts must be unique within an Identity Domain for Linux
@@ -133,6 +140,15 @@ membership lookups, and Device Code issuance. They were run with a temporary
 local pytest connection fixture because the host is not a separate
 pytest-mh-managed client; a full multihost CI run remains pending. A live
 Keycloak system-test run was not performed.
+
+The client-token cache build passed the OL10 RPM test gate (99 plus 3 tests,
+zero failures). After installation, one client-credentials token request
+served a fresh OCI user lookup, group lookup, and seven subsequent cached
+identity requests. The child returned the expected invalid-token signal for
+a deliberately bad token. The two new OCI contract tests are checked in;
+the VM does not have the SSSD system-test framework installed, so they await
+that CI environment. No interactive SSH login was repeated for this cache
+change.
 
 ## Files added
 

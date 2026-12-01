@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 #include <popt.h>
 
 #include "oidc_child/oidc_child_util.h"
@@ -47,6 +48,7 @@ const char *oidc_cmd_str[] = {
     "get-group-members",
     "refresh-access-token",
     "get-openid-configuration",
+    "get-client-credentials-token",
     NULL
 };
 
@@ -226,6 +228,33 @@ static errno_t read_client_secret_from_stdin(TALLOC_CTX *mem_ctx,
     return EOK;
 }
 
+static errno_t read_access_token_from_stdin(TALLOC_CTX *mem_ctx,
+                                             char **out)
+{
+    static const size_t max_token_size = 65536;
+    char *token;
+    ssize_t len;
+
+    token = talloc_size(mem_ctx, max_token_size + 1);
+    if (token == NULL) {
+        return ENOMEM;
+    }
+    talloc_set_destructor((void *) token, sss_erase_talloc_mem_securely);
+    errno = 0;
+    len = sss_atomic_read_s(STDIN_FILENO, token, max_token_size + 1);
+    if (len <= 0 || (size_t) len > max_token_size) {
+        talloc_free(token);
+        return len < 0 && errno != 0 ? errno : EINVAL;
+    }
+    token[len] = '\0';
+    if (strlen(token) != (size_t) len) {
+        talloc_free(token);
+        return EINVAL;
+    }
+    *out = token;
+    return EOK;
+}
+
 static errno_t set_endpoints(struct devicecode_ctx *dc_ctx,
                              const char *device_auth_endpoint,
                              const char *token_endpoint,
@@ -370,6 +399,8 @@ struct cli_opts {
     char *scope;
     char *client_secret;
     bool client_secret_stdin;
+    bool access_token_stdin;
+    char *access_token;
     char *ca_db;
     char *user_identifier_attr;
     bool libcurl_debug;
@@ -395,6 +426,11 @@ static void free_cli_opts_members(struct cli_opts *opts)
         sss_erase_mem_securely(opts->client_secret, strlen(opts->client_secret));
     }
     free(opts->client_secret);
+    if (opts->access_token != NULL) {
+        sss_erase_mem_securely(opts->access_token,
+                                strlen(opts->access_token));
+    }
+    free(opts->access_token);
     free(opts->ca_db);
     free(opts->user_identifier_attr);
     free(opts->search_str);
@@ -530,6 +566,9 @@ static int parse_cli(int argc, const char *argv[], struct cli_opts *opts)
                 _("Refresh access token"), NULL},
         {"get-openid-configuration", 0, POPT_ARG_VAL, &opts->oidc_cmd,
                 GET_OPENID_CONFIGURATION, _("Retrieve OpenID metadata"), NULL},
+        {"get-client-credentials-token", 0, POPT_ARG_VAL, &opts->oidc_cmd,
+                GET_CLIENT_CREDENTIALS_TOKEN,
+                _("Retrieve an identity lookup access token"), NULL},
         {"issuer-url", 0, POPT_ARG_STRING, &opts->issuer_url, 0,
                 _("URL of Issuer IdP"), NULL},
         {"device-auth-endpoint", 0, POPT_ARG_STRING, &opts->device_auth_endpoint, 0,
@@ -550,6 +589,8 @@ static int parse_cli(int argc, const char *argv[], struct cli_opts *opts)
                 _("Client secret/PKCS#12 password (if needed)"), NULL},
         {"client-secret-stdin", 0, POPT_ARG_NONE, NULL, 's',
                 _("Read client secret/PKCS#12 password from standard input"), NULL},
+        {"access-token-stdin", 0, POPT_ARG_NONE, NULL, 'a',
+                _("Read identity lookup access token from standard input"), NULL},
         {"idp-type", 0, POPT_ARG_STRING, &opts->idp_type, 0,
                 _("Type of the IdP (entra_id, keycloak etc)"), NULL},
         {"name", 0, POPT_ARG_STRING, &tmp_name, 0, _("Name of user or group"),
@@ -586,6 +627,9 @@ static int parse_cli(int argc, const char *argv[], struct cli_opts *opts)
             break;
         case 's':
             opts->client_secret_stdin = true;
+            break;
+        case 'a':
+            opts->access_token_stdin = true;
             break;
         case 'r':
             opts->return_tokens = true;
@@ -626,6 +670,14 @@ static int parse_cli(int argc, const char *argv[], struct cli_opts *opts)
     if (opts->client_secret != NULL && opts->client_secret_stdin) {
         fprintf(stderr, "\n--client-secret and --client-secret-stdin are "
                         "mutually exclusive.\n\n");
+        goto done;
+    }
+
+    if (opts->access_token_stdin
+            && (!IS_ID_CMD(opts->oidc_cmd)
+                || opts->client_secret_stdin || opts->client_secret != NULL)) {
+        fprintf(stderr, "\n--access-token-stdin is only valid for identity "
+                        "lookups and cannot be combined with a client secret.\n");
         goto done;
     }
 
@@ -787,6 +839,7 @@ int main(int argc, const char *argv[])
     }
 
     if (opts.oidc_cmd == GET_DEVICE_CODE
+                || opts.oidc_cmd == GET_CLIENT_CREDENTIALS_TOKEN
                 || IS_ID_CMD(opts.oidc_cmd)) {
         if (opts.client_secret_stdin) {
             ret = read_client_secret_from_stdin(main_ctx, &client_secret_tmp);
@@ -803,6 +856,69 @@ int main(int argc, const char *argv[])
                 goto done;
             }
         }
+    }
+
+    if (opts.access_token_stdin) {
+        ret = read_access_token_from_stdin(main_ctx, &client_secret_tmp);
+        if (ret != EOK) {
+            goto done;
+        }
+        opts.access_token = strdup(client_secret_tmp);
+        sss_erase_mem_securely(client_secret_tmp, strlen(client_secret_tmp));
+        if (opts.access_token == NULL) {
+            goto done;
+        }
+    }
+
+    if (opts.oidc_cmd == GET_CLIENT_CREDENTIALS_TOKEN) {
+        struct rest_ctx *rest_ctx;
+        json_t *reply = NULL;
+        json_t *cache_reply = NULL;
+        json_t *token, *expires;
+
+        if (opts.token_endpoint == NULL || opts.client_secret == NULL) {
+            goto done;
+        }
+        rest_ctx = get_rest_ctx(main_ctx, opts.libcurl_debug, opts.ca_db,
+                                opts.pkcs12_client_creds,
+                                opts.client_auth_method, opts.client_secret);
+        if (rest_ctx == NULL) {
+            goto done;
+        }
+        ret = client_credentials_grant(rest_ctx, opts.token_endpoint,
+                                       opts.client_id, opts.client_secret,
+                                       opts.scope);
+        if (ret != EOK) {
+            goto done;
+        }
+        reply = json_loads(get_http_data(rest_ctx), 0, &json_error);
+        if (!json_is_object(reply)) {
+            json_decref(reply);
+            goto done;
+        }
+        token = json_object_get(reply, "access_token");
+        expires = json_object_get(reply, "expires_in");
+        if (!json_is_string(token) || json_string_length(token) == 0
+                || !json_is_integer(expires)
+                || json_integer_value(expires) <= 0
+                || json_integer_value(expires) > INT_MAX) {
+            json_decref(reply);
+            goto done;
+        }
+        cache_reply = json_pack("{s:s,s:I}",
+                                "access_token", json_string_value(token),
+                                "expires_in", json_integer_value(expires));
+        json_decref(reply);
+        if (cache_reply == NULL) {
+            goto done;
+        }
+        ret = json_dumpf(cache_reply, stdout, JSON_COMPACT);
+        json_decref(cache_reply);
+        if (ret != 0) {
+            goto done;
+        }
+        fflush(stdout);
+        goto success;
     }
 
     if (IS_ID_CMD(opts.oidc_cmd)) {
@@ -831,8 +947,12 @@ int main(int argc, const char *argv[])
                           opts.client_auth_method,
                           dc_ctx == NULL ? opts.token_endpoint
                                          : dc_ctx->token_endpoint,
-                          opts.scope, &out);
+                          opts.scope, opts.access_token, &out);
         if (ret != EOK) {
+            if (ret == EKEYEXPIRED && opts.access_token != NULL) {
+                fputs("{\"idp_error\":\"invalid_token\"}", stdout);
+                fflush(stdout);
+            }
             DEBUG(SSSDBG_OP_FAILURE, "Id lookup failed.\n");
             goto done;
         }

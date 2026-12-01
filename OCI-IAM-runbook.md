@@ -405,6 +405,10 @@ values appropriate for required revocation speed, availability, and OCI load.
 These identity/group caches are separate from the refactor's OIDC metadata
 cache. Metadata refresh failures are retried after five seconds rather than
 once per request; that retry delay does not cache user or group data.
+Identity lookups also share an in-memory client-credentials access token until
+shortly before its reported expiry. A rejected token is cleared and the lookup
+is retried once. This is separate from Device Code user tokens, needs no extra
+configuration, and is cleared when the SSSD backend restarts.
 Do not use `sss_cache -E` as a normal operations process. It is useful for
 validation and emergency troubleshooting.
 

@@ -57,6 +57,7 @@ enum idp_opts {
 
 struct idp_id_ctx;
 struct idp_metadata_waiter;
+struct idp_token_waiter;
 
 /*
  * Issuer metadata belongs to the long-running backend, not oidc_child.
@@ -77,6 +78,14 @@ struct idp_metadata_cache {
     errno_t retry_error;
     struct tevent_req *refresh_req;
     struct idp_metadata_waiter *waiters;
+    /* Client credentials token for identity lookups, scoped to this backend. */
+    char *client_token;
+    char *client_token_endpoint;
+    time_t client_token_expires_at;
+    time_t client_token_retry_after;
+    errno_t client_token_retry_error;
+    struct tevent_req *client_token_refresh_req;
+    struct idp_token_waiter *client_token_waiters;
 };
 
 struct idp_req {
@@ -84,6 +93,7 @@ struct idp_req {
     struct idp_metadata_cache *metadata_cache;
     const char **oidc_child_extra_args;
     struct io_buffer *send_buffer;
+    bool use_client_token_cache;
 };
 
 
