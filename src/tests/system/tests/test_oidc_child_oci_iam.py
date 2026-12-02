@@ -222,3 +222,4 @@ def test_oidc_child_oci_iam__device_code_request(client: Client):
     browser_data = json.loads(result.stdout_lines[1][7:])
     assert "verification_uri" in browser_data
     assert "user_code" in browser_data
+    assert "Result does not contain" not in result.stderr

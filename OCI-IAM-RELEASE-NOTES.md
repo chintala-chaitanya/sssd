@@ -26,6 +26,8 @@ idp_type = oci_iam:https://<IDENTITY-DOMAIN>.identity.oraclecloud.com
   requesting a device code, without client authentication on that request.
 - Handles OCI responses that omit the optional Device Code polling interval by
   using the RFC 8628 default of five seconds.
+- Treats omitted optional Device Code and token response fields as normal,
+  while rejecting Device Code replies missing required fields.
 - Discovers OIDC endpoints from the configured issuer while honoring explicit
   endpoint settings first. Discovery fills only the endpoints not configured;
   this supports OCI IAM's explicit device endpoint and Entra ID's Graph `/me`
@@ -59,10 +61,10 @@ idp_type = oci_iam:https://<IDENTITY-DOMAIN>.identity.oraclecloud.com
 | File | Why it changed |
 | --- | --- |
 | `src/oidc_child/oidc_child_id.c` | Primary OCI IAM adapter: OCI SCIM requests, pagination, filter escaping, object normalization, email-name mapping, and provider dispatch; accepts a cached identity token. |
-| `src/oidc_child/oidc_child.c` | Recognizes OCI IAM configuration, rejects insecure OCI endpoint URLs, obtains client-credentials tokens, and accepts cached tokens over standard input. |
+| `src/oidc_child/oidc_child.c` | Recognizes OCI IAM configuration, rejects insecure OCI endpoint URLs, obtains client-credentials tokens, accepts cached tokens over standard input, and validates required Device Code fields. |
 | `src/oidc_child/oidc_child_curl.c` | Sends the OCI-required device-code parameter, selects device-request client authentication from shared provider behavior, and distinguishes HTTP 401 for token refresh. |
 | `src/oidc_child/oidc_child_util.h` | Carries provider behavior through the shared Device Code flow and declares the client-token command. |
-| `src/oidc_child/oidc_child_json.c` | Uses RFC 8628's five-second fallback when a Device Code response omits `interval`, and merges explicit endpoint values with discovered metadata. |
+| `src/oidc_child/oidc_child_json.c` | Uses RFC 8628's five-second fallback when a Device Code response omits `interval`, merges explicit endpoint values with discovered metadata, and avoids error logs for absent optional response fields. |
 | `src/db/sysdb.h` | Defines the cached full IdP user identifier attribute. |
 | `src/providers/idp/idp_id_eval.c` and `idp_id.h` | Store OCI's full `userName` for authentication matching, remove stale cached supplementary memberships on refresh, and use the configured stable ID-mapping seed. |
 | `src/providers/idp/idp_id.c` | Skips group lookups for uncached users, handles unsupported numeric UID/GID lookups without a backend error, and retries a lookup once after a cached token is rejected. |
@@ -74,7 +76,7 @@ idp_type = oci_iam:https://<IDENTITY-DOMAIN>.identity.oraclecloud.com
 | `src/man/sssd-idp.5.xml` | Documents OCI IAM configuration, issuer discovery, metadata-cache lifetime, HTTPS requirements, and Linux username mapping. |
 | `src/tests/system/tests/test_oidc_child.py` | Adds regression coverage for HTTPS-only OCI endpoints and explicit endpoint precedence. |
 | `src/tests/system/tests/test_idp.py` | Adds regression coverage for removal of stale IdP group memberships and numeric UID/GID lookup handling. |
-| `src/tests/system/tests/test_oidc_child_oci_iam.py` | New OCI IAM contract tests for SCIM lookups, Device Code behavior, token reuse, and invalid-token signaling. |
+| `src/tests/system/tests/test_oidc_child_oci_iam.py` | New OCI IAM contract tests for SCIM lookups, Device Code behavior, optional-field logging, token reuse, and invalid-token signaling. |
 | `OCI-IAM-runbook.md` | New operational guide for building, deploying, configuring, and testing on OL10. |
 
 ## Security and compatibility
@@ -159,6 +161,11 @@ and none failed. Unknown numeric UID/GID lookups returned no entry without
 the earlier backend errors; cached OCI IDs, local groups, and the OCI user's
 supplementary groups still resolved. The Keycloak system regression test was
 added but has not been run without a Keycloak test environment.
+
+The optional-field logging fix passed the OL10 RPM test gate (102 passed, two
+skipped, none failed). A direct OCI Device Code request completed with no
+error-level entries in any SSSD log after installation. OCI and local NSS
+lookups still resolved with the expected groups.
 
 ## Files added
 

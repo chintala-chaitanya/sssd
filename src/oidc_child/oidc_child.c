@@ -1060,6 +1060,15 @@ int main(int argc, const char *argv[])
             goto done;
         }
 
+        if (dc_ctx->device_code == NULL
+                || (opts.oidc_cmd == GET_DEVICE_CODE
+                    && (dc_ctx->user_code == NULL
+                        || dc_ctx->verification_uri == NULL))) {
+            DEBUG(SSSDBG_OP_FAILURE, "Incomplete Device Code reply.\n");
+            ret = EINVAL;
+            goto done;
+        }
+
         trace_device_code(dc_ctx, (opts.oidc_cmd == GET_DEVICE_CODE));
 
         ret = get_token(main_ctx, dc_ctx, opts.client_id, opts.client_secret,

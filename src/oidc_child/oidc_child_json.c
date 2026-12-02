@@ -55,6 +55,16 @@ static char *get_json_string(TALLOC_CTX *mem_ctx, const json_t *root,
     return str;
 }
 
+static char *get_optional_json_string(TALLOC_CTX *mem_ctx,
+                                      const json_t *root, const char *attr)
+{
+    if (json_object_get(root, attr) == NULL) {
+        return NULL;
+    }
+
+    return get_json_string(mem_ctx, root, attr);
+}
+
 static const char *get_json_const_string_from_first_key(const json_t *root,
                                                         const char *attr)
 {
@@ -414,7 +424,7 @@ errno_t parse_result(struct devicecode_ctx *dc_ctx)
         goto done;
     }
 
-    dc_ctx->user_code = get_json_string(dc_ctx, root, "user_code");
+    dc_ctx->user_code = get_optional_json_string(dc_ctx, root, "user_code");
     if (dc_ctx->user_code != NULL) {
         talloc_set_destructor((void *) dc_ctx->user_code, sss_erase_talloc_mem_securely);
     }
@@ -422,18 +432,18 @@ errno_t parse_result(struct devicecode_ctx *dc_ctx)
     if (dc_ctx->device_code != NULL) {
         talloc_set_destructor((void *) dc_ctx->device_code, sss_erase_talloc_mem_securely);
     }
-    dc_ctx->verification_uri = get_json_string(dc_ctx, root,
-                                               "verification_uri");
+    dc_ctx->verification_uri = get_optional_json_string(dc_ctx, root,
+                                                        "verification_uri");
     if (dc_ctx->verification_uri == NULL) {
         /* Google uses _urL rather than _urI, see e.g.
          * https://developers.google.com/identity/protocols/oauth2/limited-input-device
          * Old Azure AD v1 endpoints do the same. */
-        dc_ctx->verification_uri = get_json_string(dc_ctx, root,
-                                                   "verification_url");
+        dc_ctx->verification_uri = get_optional_json_string(dc_ctx, root,
+                                                            "verification_url");
     }
-    dc_ctx->verification_uri_complete = get_json_string(dc_ctx, root,
-                                                   "verification_uri_complete");
-    dc_ctx->message = get_json_string(dc_ctx, root, "message");
+    dc_ctx->verification_uri_complete = get_optional_json_string(dc_ctx, root,
+                                                          "verification_uri_complete");
+    dc_ctx->message = get_optional_json_string(dc_ctx, root, "message");
     /* RFC 8628 section 3.5 specifies five seconds as the default polling
      * interval when an authorization server omits this optional member. */
     if (json_object_get(root, "interval") == NULL) {
@@ -495,8 +505,8 @@ errno_t parse_token_result(struct devicecode_ctx *dc_ctx,
             json_decref(result);
             return EAGAIN;
         } else {
-            *error_description = get_json_string(dc_ctx, result,
-                                                 "error_description");
+            *error_description = get_optional_json_string(dc_ctx, result,
+                                                          "error_description");
             DEBUG(SSSDBG_OP_FAILURE, "Token request failed with [%s][%s].\n",
                                      json_string_value(tmp),
                                      *error_description);
@@ -521,13 +531,14 @@ errno_t parse_token_result(struct devicecode_ctx *dc_ctx,
                                                    dc_ctx->td->result,
                                                    ACCESS_TOKEN);
     dc_ctx->td->id_token = json_object_get(dc_ctx->td->result, ID_TOKEN);
-    dc_ctx->td->id_token_str = get_json_string(dc_ctx->td, dc_ctx->td->result,
-                                               ID_TOKEN);
+    dc_ctx->td->id_token_str = get_optional_json_string(dc_ctx->td,
+                                                       dc_ctx->td->result,
+                                                       ID_TOKEN);
     dc_ctx->td->refresh_token = json_object_get(dc_ctx->td->result,
                                                 REFRESH_TOKEN);
-    dc_ctx->td->refresh_token_str = get_json_string(dc_ctx->td,
-                                                    dc_ctx->td->result,
-                                                    REFRESH_TOKEN);
+    dc_ctx->td->refresh_token_str = get_optional_json_string(dc_ctx->td,
+                                                             dc_ctx->td->result,
+                                                             REFRESH_TOKEN);
 
     return EOK;
 }
