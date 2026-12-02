@@ -165,7 +165,10 @@ added but has not been run without a Keycloak test environment.
 The optional-field logging fix passed the OL10 RPM test gate (102 passed, two
 skipped, none failed). A direct OCI Device Code request completed with no
 error-level entries in any SSSD log after installation. OCI and local NSS
-lookups still resolved with the expected groups.
+lookups still resolved with the expected groups. A fresh OCI SSH Device Code
+login then succeeded; the SSSD service remained active with no restart, and
+none of the six current SSSD logs recorded an error-level entry during that
+login.
 
 ## Files added
 
