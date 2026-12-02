@@ -70,6 +70,41 @@ def test_idp__group(client: Client, keycloak: Keycloak, use_fully_qualified_name
     assert out.stdout.endswith(":")
 
 
+@pytest.mark.topology(KnownTopology.Keycloak)
+@pytest.mark.builtwith(client="idp-provider")
+def test_idp__numeric_lookup(client: Client, keycloak: Keycloak):
+    """Cached numeric IDs resolve; an unknown ID does not fail the backend."""
+
+    keycloak.user("user1").add(password="Secret123")
+    keycloak.group("group1").add()
+    client.sssd.dom("test")["use_fully_qualified_names"] = "false"
+    client.sssd.domain["debug_level"] = "0x3ff0"
+    client.sssd.start(check_config=False)
+
+    user = client.host.conn.run("getent passwd user1").stdout.strip()
+    group = client.host.conn.run("getent group group1").stdout.strip()
+    uid = int(user.split(":")[2])
+    gid = int(group.split(":")[2])
+
+    assert client.host.conn.run(f"getent passwd {uid}").stdout.strip() == user
+    assert client.host.conn.run(f"getent group {gid}").stdout.strip() == group
+
+    unknown_id = uid + 1 if uid + 1 != gid else uid + 2
+    log_file = f"/var/log/sssd/sssd_{client.sssd.default_domain}.log"
+    log_size = len(client.fs.read(log_file))
+
+    assert client.host.conn.run(
+        f"getent passwd {unknown_id}", raise_on_error=False
+    ).rc != 0
+    assert client.host.conn.run(
+        f"getent group {unknown_id}", raise_on_error=False
+    ).rc != 0
+
+    new_log = client.fs.read(log_file)[log_size:]
+    assert f"Skipping unsupported numeric IdP lookup [{unknown_id}]" in new_log
+    assert "Unsupported filter type [2]" not in new_log
+
+
 @pytest.mark.parametrize("use_fully_qualified_names", ["true", "false"])
 @pytest.mark.topology(KnownTopology.Keycloak)
 @pytest.mark.builtwith(client="idp-provider")

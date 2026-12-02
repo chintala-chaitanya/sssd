@@ -516,6 +516,21 @@ idp_handle_acct_req_send(TALLOC_CTX *mem_ctx,
         goto done;
     }
 
+    /* The oidc_child identity commands support name-based lookups only.
+     * The NSS responder has already checked sysdb before asking the backend
+     * for an ID number, so there is nothing to fetch if it reaches us. */
+    if (ar->filter_type == BE_FILTER_IDNUM
+            && ((ar->entry_type & BE_REQ_TYPE_MASK) == BE_REQ_USER
+                || (ar->entry_type & BE_REQ_TYPE_MASK) == BE_REQ_GROUP)) {
+        DEBUG(SSSDBG_TRACE_FUNC,
+              "Skipping unsupported numeric IdP lookup [%s].\n",
+              ar->filter_value);
+        state->dp_error = DP_ERR_OK;
+        state->err = "No IdP lookup by numeric ID";
+        ret = EOK;
+        goto done;
+    }
+
     switch (ar->entry_type & BE_REQ_TYPE_MASK) {
     case BE_REQ_USER: /* user */
         subreq = idp_users_get_send(state, be_ctx->ev, idp_id_ctx,

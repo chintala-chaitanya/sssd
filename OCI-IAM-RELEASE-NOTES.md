@@ -40,6 +40,9 @@ idp_type = oci_iam:https://<IDENTITY-DOMAIN>.identity.oraclecloud.com
   backend until shortly before expiry, coalesces concurrent refreshes, and
   refreshes once after a 401 response. This does not cache Device Code user
   tokens or change user/group cache lifetimes.
+- Returns a clean no-match result for uncached numeric UID/GID lookups that
+  the name-based IdP interface cannot resolve, while retaining cached numeric
+  user and group lookups.
 - Maps OCI SCIM object IDs deterministically to SSSD-generated UID/GID values.
 - Allows a stable `idp_idmap_seed` to preserve those numeric IDs when moving
   from an explicit token endpoint to issuer discovery.
@@ -62,7 +65,7 @@ idp_type = oci_iam:https://<IDENTITY-DOMAIN>.identity.oraclecloud.com
 | `src/oidc_child/oidc_child_json.c` | Uses RFC 8628's five-second fallback when a Device Code response omits `interval`, and merges explicit endpoint values with discovered metadata. |
 | `src/db/sysdb.h` | Defines the cached full IdP user identifier attribute. |
 | `src/providers/idp/idp_id_eval.c` and `idp_id.h` | Store OCI's full `userName` for authentication matching, remove stale cached supplementary memberships on refresh, and use the configured stable ID-mapping seed. |
-| `src/providers/idp/idp_id.c` | Skips group lookups for uncached users and retries a lookup once after a cached token is rejected. |
+| `src/providers/idp/idp_id.c` | Skips group lookups for uncached users, handles unsupported numeric UID/GID lookups without a backend error, and retries a lookup once after a cached token is rejected. |
 | `src/providers/idp/idp_auth.c` | Selects the OIDC `sub` claim as OCI IAM's default authenticated-user identifier while honoring a configured identifier claim. |
 | `src/providers/idp/idp_auth_eval.c` | Validates the OIDC `sub` claim against the cached full OCI identifier rather than the SCIM object ID. |
 | `src/util/oidc_provider.c` and `.h` | Define the shared provider-behavior table and enum instead of an OCI-specific boolean in the Device Code path. |
@@ -70,7 +73,7 @@ idp_type = oci_iam:https://<IDENTITY-DOMAIN>.identity.oraclecloud.com
 | `src/providers/idp/idp_opts.c`, `idp_init.c`, `idp_auth.h`, and `src/config/cfg_rules.ini` | Add the configurable authenticated-user claim and stable ID-mapping seed while preserving existing mapping behavior by default. |
 | `src/man/sssd-idp.5.xml` | Documents OCI IAM configuration, issuer discovery, metadata-cache lifetime, HTTPS requirements, and Linux username mapping. |
 | `src/tests/system/tests/test_oidc_child.py` | Adds regression coverage for HTTPS-only OCI endpoints and explicit endpoint precedence. |
-| `src/tests/system/tests/test_idp.py` | Adds regression coverage for removal of stale IdP group memberships. |
+| `src/tests/system/tests/test_idp.py` | Adds regression coverage for removal of stale IdP group memberships and numeric UID/GID lookup handling. |
 | `src/tests/system/tests/test_oidc_child_oci_iam.py` | New OCI IAM contract tests for SCIM lookups, Device Code behavior, token reuse, and invalid-token signaling. |
 | `OCI-IAM-runbook.md` | New operational guide for building, deploying, configuring, and testing on OL10. |
 
@@ -149,6 +152,13 @@ a deliberately bad token. The two new OCI contract tests are checked in;
 the VM does not have the SSSD system-test framework installed, so they await
 that CI environment. No interactive SSH login was repeated for this cache
 change.
+
+The numeric lookup fix was built as an OL10 `sssd-idp` RPM and installed on
+the OCI test host. The RPM build passed 102 packaged tests, with two skipped
+and none failed. Unknown numeric UID/GID lookups returned no entry without
+the earlier backend errors; cached OCI IDs, local groups, and the OCI user's
+supplementary groups still resolved. The Keycloak system regression test was
+added but has not been run without a Keycloak test environment.
 
 ## Files added
 
